@@ -73,6 +73,7 @@ describe('cutting core', () => {
     const next = placed(original, { partId: 'side', instance: 0, rotated: false });
     expect(original.strips).toHaveLength(0);
     expect(next.strips).toHaveLength(1);
+    expect(next.placementOrder).toEqual([{ partId: 'side', instance: 0 }]);
   });
 
   it('rejects a duplicate instance', () => {
@@ -151,9 +152,52 @@ describe('cutting core', () => {
     expect(summarizeCuttingPlan(thrice).complete).toBe(false);
   });
 
+  it('undoes the latest action even when it targeted an earlier strip', () => {
+    const parts: readonly CutPart[] = [
+      { id: 'panel', width: 100, height: 100, quantity: 3, canRotate: true },
+    ];
+    let plan = createCuttingPlan(parts, PROTOTYPE_SHEET);
+    plan = placed(plan, { partId: 'panel', instance: 0, rotated: false });
+    plan = placed(plan, { partId: 'panel', instance: 1, rotated: false });
+    plan = placed(plan, {
+      partId: 'panel',
+      instance: 2,
+      rotated: false,
+      stripIndex: 0,
+    });
+
+    const undone = undoLastPlacement(plan);
+    expect(undone.strips).toHaveLength(2);
+    expect(undone.strips[0]?.placements.map((item) => item.instance)).toEqual([0]);
+    expect(undone.strips[1]?.placements.map((item) => item.instance)).toEqual([1]);
+    expect(undone.placementOrder).toEqual([
+      { partId: 'panel', instance: 0 },
+      { partId: 'panel', instance: 1 },
+    ]);
+  });
+
+  it('accepts exact fits and does not count cuts at sheet edges', () => {
+    const exactParts: readonly CutPart[] = [
+      { id: 'wide', width: 1388, height: 1023, quantity: 4, canRotate: false },
+    ];
+    let plan = createCuttingPlan(exactParts, PROTOTYPE_SHEET);
+    plan = placed(plan, { partId: 'wide', instance: 0, rotated: false });
+    plan = placed(plan, { partId: 'wide', instance: 1, rotated: false, stripIndex: 0 });
+    plan = placed(plan, { partId: 'wide', instance: 2, rotated: false });
+    plan = placed(plan, { partId: 'wide', instance: 3, rotated: false, stripIndex: 1 });
+
+    expect(summarizeCuttingPlan(plan)).toMatchObject({
+      complete: true,
+      largestUsefulOffcut: null,
+      sawPasses: 3,
+    });
+    expect(plan.strips[1]).toMatchObject({ y: 1027, height: 1023 });
+    expect(plan.strips[0]?.placements[1]).toMatchObject({ x: 1392, width: 1388 });
+  });
+
   it('rejects a new strip when the sheet height would be exceeded', () => {
     const tallParts: readonly CutPart[] = [
-      { id: 'panel', width: 100, height: 1022, quantity: 2, canRotate: true },
+      { id: 'panel', width: 100, height: 1024, quantity: 2, canRotate: true },
     ];
     let plan = createCuttingPlan(tallParts, PROTOTYPE_SHEET);
     plan = placed(plan, { partId: 'panel', instance: 0, rotated: false });
