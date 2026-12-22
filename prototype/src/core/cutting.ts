@@ -40,6 +40,7 @@ export type CuttingPlan = Readonly<{
   sheet: SheetSpec;
   parts: readonly CutPart[];
   strips: readonly Strip[];
+  placementOrder: readonly PartInstance[];
 }>;
 
 export type PlacementRequest = PartInstance &
@@ -134,6 +135,7 @@ export function createCuttingPlan(
     sheet: Object.freeze({ ...sheet }),
     parts: Object.freeze(parts.map((part) => Object.freeze({ ...part }))),
     strips: Object.freeze([]),
+    placementOrder: Object.freeze([]),
   };
 }
 
@@ -157,11 +159,11 @@ function placedKeys(plan: CuttingPlan): Set<string> {
   );
 }
 
-function stripUsedWidth(strip: Strip, kerf: number): number {
+function stripContentEnd(strip: Strip): number {
   if (strip.placements.length === 0) return 0;
   const last = strip.placements[strip.placements.length - 1];
   if (last === undefined) return 0;
-  return last.x + last.width + kerf;
+  return last.x + last.width;
 }
 
 function nextStripY(plan: CuttingPlan): number {
@@ -199,11 +201,11 @@ export function placePart(plan: CuttingPlan, request: PlacementRequest): Placeme
   const usable = usableSheetSize(plan.sheet);
 
   if (request.stripIndex === undefined) {
-    if (size.width + plan.sheet.kerf > usable.width) {
+    if (size.width > usable.width) {
       return failure('PART_TOO_WIDE', 'The part does not fit across the usable sheet width.');
     }
     const y = nextStripY(plan);
-    if (y + size.height + plan.sheet.kerf > usable.height) {
+    if (y + size.height > usable.height) {
       return failure('SHEET_HEIGHT_EXCEEDED', 'There is not enough sheet height for another strip.');
     }
 
@@ -227,6 +229,10 @@ export function placePart(plan: CuttingPlan, request: PlacementRequest): Placeme
       plan: {
         ...plan,
         strips: Object.freeze([...plan.strips, Object.freeze(strip)]),
+        placementOrder: Object.freeze([
+          ...plan.placementOrder,
+          Object.freeze({ partId: request.partId, instance: request.instance }),
+        ]),
       },
     };
   }
@@ -238,8 +244,8 @@ export function placePart(plan: CuttingPlan, request: PlacementRequest): Placeme
   if (size.height > strip.height) {
     return failure('PART_TOO_TALL', 'The part is wider than the strip.');
   }
-  const x = stripUsedWidth(strip, plan.sheet.kerf);
-  if (x + size.width + plan.sheet.kerf > usable.width) {
+  const x = stripContentEnd(strip) + plan.sheet.kerf;
+  if (x + size.width > usable.width) {
     return failure('PART_TOO_WIDE', 'There is not enough room left in this strip.');
   }
 
@@ -262,7 +268,14 @@ export function placePart(plan: CuttingPlan, request: PlacementRequest): Placeme
   return {
     ok: true,
     placement,
-    plan: { ...plan, strips: Object.freeze(strips) },
+    plan: {
+      ...plan,
+      strips: Object.freeze(strips),
+      placementOrder: Object.freeze([
+        ...plan.placementOrder,
+        Object.freeze({ partId: request.partId, instance: request.instance }),
+      ]),
+    },
   };
 }
 
@@ -303,8 +316,10 @@ export function largestUsefulOffcut(plan: CuttingPlan): Rectangle | null {
   if (sheetTail !== null) candidates.push(sheetTail);
 
   plan.strips.forEach((strip, stripIndex) => {
+    const contentEnd = stripContentEnd(strip);
+    const separationKerf = contentEnd < usable.width ? plan.sheet.kerf : 0;
     const tail = rectangle(
-      Math.max(0, usable.width - stripUsedWidth(strip, plan.sheet.kerf)),
+      Math.max(0, usable.width - contentEnd - separationKerf),
       strip.height,
       'strip_tail',
       plan.sheet.usefulOffcutMinSide,
@@ -324,9 +339,12 @@ export function largestUsefulOffcut(plan: CuttingPlan): Rectangle | null {
 }
 
 export function countSawPasses(plan: CuttingPlan): number {
+  const usable = usableSheetSize(plan.sheet);
   return plan.strips.reduce((total, strip) => {
-    const stripCut = 1;
-    const crossCuts = strip.placements.length;
+    const stripCut = strip.y + strip.height < usable.height ? 1 : 0;
+    const crossCuts = strip.placements.filter(
+      (placement) => placement.x + placement.width < usable.width,
+    ).length;
     const widthTrims = strip.placements.filter((placement) => placement.height < strip.height).length;
     return total + stripCut + crossCuts + widthTrims;
   }, 0);
@@ -350,18 +368,24 @@ export function summarizeCuttingPlan(plan: CuttingPlan): CuttingSummary {
 }
 
 export function undoLastPlacement(plan: CuttingPlan): CuttingPlan {
-  const strips = [...plan.strips];
-  const lastStrip = strips[strips.length - 1];
-  if (lastStrip === undefined) return plan;
+  const lastAction = plan.placementOrder[plan.placementOrder.length - 1];
+  if (lastAction === undefined) return plan;
 
-  const placements = lastStrip.placements.slice(0, -1);
-  if (placements.length === 0) {
-    strips.pop();
-  } else {
-    strips[strips.length - 1] = Object.freeze({
-      ...lastStrip,
-      placements: Object.freeze(placements),
-    });
-  }
-  return { ...plan, strips: Object.freeze(strips) };
+  const key = instanceKey(lastAction);
+  const strips = plan.strips
+    .map((strip) =>
+      Object.freeze({
+        ...strip,
+        placements: Object.freeze(
+          strip.placements.filter((placement) => instanceKey(placement) !== key),
+        ),
+      }),
+    )
+    .filter((strip) => strip.placements.length > 0);
+
+  return {
+    ...plan,
+    strips: Object.freeze(strips),
+    placementOrder: Object.freeze(plan.placementOrder.slice(0, -1)),
+  };
 }
